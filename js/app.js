@@ -299,9 +299,8 @@ async function registrarCorreccion({ tipo, productoId, fecha, valorAnterior, val
    ========================================================================== */
 
 async function cargarProductos() {
-  const { data, error } = await sb.from("productos").select("*").order("nombre");
-  throwIfError(error);
-  productos = (data || []).map(mapProducto);
+  const data = await traerTodas(() => sb.from("productos").select("*").order("nombre").order("id"));
+  productos = data.map(mapProducto);
   productosPorId = {};
   productos.forEach(p => { productosPorId[p.id] = p; });
 }
@@ -314,7 +313,7 @@ const diaCache = { fecha: null, stock: new Map(), inv: new Map(), desp: new Map(
 async function cargarEstado() {
   const fecha = fechaTrabajo();
   const [{ data: stockRows, error: e1 }, { data: invHoy, error: e2 }, { data: despHoy, error: e3 }, { data: sugHoy, error: e4 }] = await Promise.all([
-    sb.from("stock").select("*"),
+    traerTodas(() => sb.from("stock").select("*").order("producto_id")).then(data => ({ data, error: null })),
     sb.from("inventarios").select("*").eq("fecha", fecha),
     sb.from("despachos").select("*").eq("fecha", fecha),
     sb.from("sugeridos").select("*").eq("fecha", fecha),
@@ -1581,18 +1580,67 @@ let platanoAjustes = [];
 
 const PLATANO_PROVEEDORES_SUGERIDOS = ["Gerardo Carvajal", "Alejandro Granados", "Finca Valle", "Alejandro Arias", "Zuleta", "Flor del Plátano"];
 
+// Supabase entrega como máximo 1000 filas por consulta. Para las tablas que se
+// cargan completas (el plátano es un acumulado), se piden de a 1000 hasta traer
+// todas: si no, las filas más viejas quedaban por fuera y los saldos de los
+// lotes se descuadraban cada vez que se registraba una salida nueva.
+async function traerTodas(crearConsulta) {
+  const filas = [];
+  for (let desde = 0; ; desde += 1000) {
+    const { data, error } = await crearConsulta().range(desde, desde + 999);
+    throwIfError(error);
+    filas.push(...(data || []));
+    if (!data || data.length < 1000) return filas;
+  }
+}
+
+// Los saldos (verde, lotes, deshidrate, préstamos, kg por canasta) los calcula
+// Supabase con platano_resumen() (migration_v13.sql) y llegan ya sumados; de
+// los movimientos solo se bajan las fechas que se están mirando. Si esa función
+// todavía no existe, se baja todo el historial y se suma aquí como antes.
+let platanoResumen = null;
+let platanoRango = null; // { desde, hasta } de los movimientos cargados; null = todo el historial
+
+function platanoRangoNecesario() {
+  const hoy = todayISO();
+  const comparar = document.getElementById("filtroFechaPlatano").value || hoy;
+  const desde = document.getElementById("platMovDesde").value || hoy;
+  const hasta = document.getElementById("platMovHasta").value || hoy;
+  return { desde: comparar < desde ? comparar : desde, hasta: comparar > hasta ? comparar : hasta };
+}
+
 async function cargarPlatano() {
-  const [{ data: e, error: e1 }, { data: m, error: e2 }, { data: s, error: e3 }, { data: a, error: e4 }] = await Promise.all([
-    sb.from("platano_entradas").select("*").order("fecha", { ascending: false }).order("creado_en", { ascending: false }),
-    sb.from("platano_maduracion").select("*").order("fecha", { ascending: false }).order("creado_en", { ascending: false }),
-    sb.from("platano_salidas").select("*").order("fecha", { ascending: false }).order("creado_en", { ascending: false }),
-    sb.from("platano_ajustes_canastas").select("*").order("fecha", { ascending: false }).order("creado_en", { ascending: false }),
+  const rango = platanoRangoNecesario();
+  const consulta = (tabla, conRango) => () => {
+    let q = sb.from(tabla).select("*");
+    if (conRango) q = q.gte("fecha", rango.desde).lte("fecha", rango.hasta);
+    return q.order("fecha", { ascending: false }).order("creado_en", { ascending: false }).order("id");
+  };
+  const tablas = ["platano_entradas", "platano_maduracion", "platano_salidas", "platano_ajustes_canastas"];
+  const [resumen, ...movs] = await Promise.all([
+    sb.rpc("platano_resumen"),
+    ...tablas.map(t => traerTodas(consulta(t, true))),
   ]);
-  throwIfError(e1); throwIfError(e2); throwIfError(e3); throwIfError(e4);
-  platanoEntradas = e || [];
-  platanoMaduraciones = m || [];
-  platanoSalidas = s || [];
-  platanoAjustes = a || [];
+  let datos = movs;
+  if (resumen.error) {
+    // Falta correr migration_v13.sql: se baja todo para poder sumar aquí.
+    datos = await Promise.all(tablas.map(t => traerTodas(consulta(t, false))));
+    platanoResumen = null;
+    platanoRango = null;
+  } else {
+    platanoResumen = resumen.data;
+    platanoRango = rango;
+  }
+  [platanoEntradas, platanoMaduraciones, platanoSalidas, platanoAjustes] = datos;
+}
+
+// Al cambiar las fechas de la pestaña, si se sale de lo ya cargado se pide de nuevo.
+async function platanoFechasCambiaron() {
+  const r = platanoRangoNecesario();
+  if (platanoRango && (r.desde < platanoRango.desde || r.hasta > platanoRango.hasta)) {
+    try { await cargarPlatano(); } catch (err) { toast(err.message || "No se pudo cargar el plátano", true); }
+  }
+  renderPlatanoHistorial();
 }
 
 // El sugerido de Platano Verde/Maduro se pega junto con el de todos los demas
@@ -1668,6 +1716,7 @@ function fmtCanastasPlatano(n) {
 }
 
 function platanoVerdeDisponible() {
+  if (platanoResumen) return { kg: Number(platanoResumen.verde.kg), canastas: Number(platanoResumen.verde.canastas) };
   const sumar = (arr, campo) => arr.reduce((a, r) => a + Number(r[campo]), 0);
   const salidasVerde = platanoSalidas.filter(s => s.producto === "VERDE");
   const ajustesVerde = platanoAjustes.filter(a => a.ubicacion === "VERDE");
@@ -1680,6 +1729,9 @@ function platanoVerdeDisponible() {
 // Todos los lotes que alguna vez existieron, con su saldo actual (puede ser 0
 // si ya se vendio por completo -- igual se puede volver a usar ese numero).
 function platanoTodosLosLotes() {
+  if (platanoResumen) {
+    return platanoResumen.lotes.map(l => ({ lote: Number(l.lote), kg: Number(l.kg), canastas: Number(l.canastas) })).sort((a, b) => a.lote - b.lote);
+  }
   const numeros = new Set(platanoMaduraciones.map(m => Number(m.lote)));
   const lista = [];
   numeros.forEach(lote => {
@@ -1696,6 +1748,10 @@ function platanoTodosLosLotes() {
 // Cuanto se ha perdido por deshidrate (todo el historico), comparado contra
 // todo lo que ha pasado por maduracion, para saber la tasa promedio de merma.
 function platanoAnalisisDeshidrate() {
+  if (platanoResumen) {
+    const totalMermaKg = Number(platanoResumen.deshidrate.merma), totalMaduradoKg = Number(platanoResumen.deshidrate.madurado);
+    return { totalMermaKg, totalMaduradoKg, porcentaje: totalMaduradoKg > 0 ? (totalMermaKg / totalMaduradoKg) * 100 : 0 };
+  }
   const esDeshidrate = a => (a.concepto || "").trim().toLowerCase().includes("deshidrat");
   const totalMermaKg = platanoAjustes.filter(esDeshidrate).reduce((s, a) => s + Math.abs(Math.min(0, Number(a.kilos))), 0);
   const totalMaduradoKg = platanoMaduraciones.reduce((s, m) => s + Number(m.peso_neto), 0);
@@ -1711,6 +1767,10 @@ function platanoLotesActivos() {
 // comparado con lo que normalmente da una canasta de platano.
 const PLATANO_UMBRAL_INUSUAL = 0.10; // 10% de diferencia contra el promedio historico
 function platanoFactorHistorico() {
+  if (platanoResumen) {
+    const f = platanoResumen.factor || {};
+    return Number(f.n) >= 5 ? { media: Number(f.media), n: Number(f.n) } : null;
+  }
   const ratios = [...platanoEntradas, ...platanoMaduraciones, ...platanoSalidas]
     .filter(r => Number(r.canastas) > 0 && Number(r.peso_bruto) > 0)
     .map(r => Number(r.peso_bruto) / Number(r.canastas));
@@ -1990,10 +2050,10 @@ function renderPlatanoHistorial() {
   renderPlatanoSalidasHist(enRango, textoFiltro);
   renderPlatanoOtrosHist(enRango);
 }
-document.getElementById("filtroFechaPlatano").addEventListener("change", renderPlatanoHistorial);
-["platMovDesde", "platMovHasta"].forEach(id => document.getElementById(id).addEventListener("change", renderPlatanoHistorial));
+document.getElementById("filtroFechaPlatano").addEventListener("change", platanoFechasCambiaron);
+["platMovDesde", "platMovHasta"].forEach(id => document.getElementById(id).addEventListener("change", platanoFechasCambiaron));
 document.getElementById("platMovTexto").addEventListener("input", renderPlatanoHistorial);
-document.getElementById("btnFiltrarPlatanoMov").addEventListener("click", renderPlatanoHistorial);
+document.getElementById("btnFiltrarPlatanoMov").addEventListener("click", platanoFechasCambiaron);
 
 function buscarPlatanoRegistro(origen, id) {
   const arr = {
@@ -2281,6 +2341,7 @@ function renderPlatano() {
 // devuelto (todo el historico, no se reinicia). Saldo positivo = yo debo,
 // saldo negativo = me deben (si se pago de mas).
 function platanoDeudaPorProveedor() {
+  const desdeResumen = platanoResumen ? platanoResumen.prestamos : null;
   const mapa = new Map();
   const sumar = (nombreCrudo, campo, valor) => {
     const nombre = (nombreCrudo || "Sin proveedor").trim();
@@ -2289,8 +2350,12 @@ function platanoDeudaPorProveedor() {
     prev[campo] += valor;
     mapa.set(key, prev);
   };
-  platanoEntradas.filter(r => r.es_prestamo).forEach(r => sumar(r.proveedor, "prestado", Number(r.peso_neto)));
-  platanoSalidas.filter(r => r.es_pago_prestamo).forEach(r => sumar(r.destino, "pagado", Number(r.peso_neto)));
+  if (desdeResumen) {
+    desdeResumen.forEach(p => { sumar(p.nombre, "prestado", Number(p.prestado)); sumar(p.nombre, "pagado", Number(p.pagado)); });
+  } else {
+    platanoEntradas.filter(r => r.es_prestamo).forEach(r => sumar(r.proveedor, "prestado", Number(r.peso_neto)));
+    platanoSalidas.filter(r => r.es_pago_prestamo).forEach(r => sumar(r.destino, "pagado", Number(r.peso_neto)));
+  }
   return Array.from(mapa.values()).map(v => ({ ...v, saldo: v.prestado - v.pagado }));
 }
 
@@ -3067,17 +3132,15 @@ async function eliminarProducto(id) {
 
 document.getElementById("btnBackup").addEventListener("click", async () => {
   try {
+    // Completo, de a 1000 filas (inventarios ya pasa de 2000).
+    const todas = (tabla, orden = "id") => traerTodas(() => sb.from(tabla).select("*").order(orden));
     const [prods, stock, invs, desps, difs, corrs] = await Promise.all([
-      sb.from("productos").select("*"),
-      sb.from("stock").select("*"),
-      sb.from("inventarios").select("*"),
-      sb.from("despachos").select("*"),
-      sb.from("diferencias").select("*"),
-      sb.from("correcciones").select("*"),
+      todas("productos"), todas("stock", "producto_id"), todas("inventarios"),
+      todas("despachos"), todas("diferencias"), todas("correcciones"),
     ]);
     const payload = {
-      productos: prods.data, stock: stock.data, inventarios: invs.data,
-      despachos: desps.data, diferencias: difs.data, correcciones: corrs.data,
+      productos: prods, stock, inventarios: invs,
+      despachos: desps, diferencias: difs, correcciones: corrs,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -3227,8 +3290,8 @@ async function cargarCaja() {
     const [{ data: cfgRows, error: e0 }, { data: cats, error: e1 }, { data: movs, error: e2 }, { data: cierres, error: e3 }, { data: reap, error: e4 }] = await Promise.all([
       sb.from("caja_config").select("*"),
       sb.from("caja_categorias").select("*").order("orden"),
-      sb.from("caja_movimientos").select("*"),
-      sb.from("caja_cierres").select("*"),
+      traerTodas(() => sb.from("caja_movimientos").select("*").order("id")).then(data => ({ data, error: null })),
+      traerTodas(() => sb.from("caja_cierres").select("*").order("fecha")).then(data => ({ data, error: null })),
       sb.from("caja_reaperturas").select("*").order("creado_en", { ascending: false }),
     ]);
     const err = e0 || e1 || e2 || e3 || e4;
