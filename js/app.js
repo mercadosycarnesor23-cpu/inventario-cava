@@ -1976,13 +1976,34 @@ function renderPlatanoEntradasHist(enRango, textoFiltro) {
   wirePlatanoAccionesEnTabla("tablaPlatanoEntradasHist");
 }
 
+// Salidas agrupadas: primero todo el maduro y luego todo el verde, cada grupo
+// con su total; dentro de cada grupo, ordenadas por destino (y en maduro por
+// lote), y las más recientes primero.
 function renderPlatanoSalidasHist(enRango, textoFiltro) {
+  const destinoDe = (r) => normalizarNombreSugerido(r.destino || "");
   const filas = platanoSalidas
     .filter(r => enRango(r.fecha))
-    .filter(r => !textoFiltro || normalizarNombreSugerido(r.destino || "").includes(textoFiltro))
+    .filter(r => !textoFiltro || destinoDe(r).includes(textoFiltro))
     .sort(ordenarPlatanoPorFecha)
-    .slice(0, 300);
-  document.getElementById("tablaPlatanoSalidasHist").innerHTML = filas.map(r => `
+    .slice(0, 300) // las 300 más recientes; luego se agrupan
+    .sort((a, b) => (a.producto === b.producto ? 0 : a.producto === "MADURO" ? -1 : 1)
+      || destinoDe(a).localeCompare(destinoDe(b), "es")
+      || (Number(a.lote) || 0) - (Number(b.lote) || 0)
+      || ordenarPlatanoPorFecha(a, b));
+  const grupos = [["MADURO", "Maduro"], ["VERDE", "Verde"]].map(([producto, titulo]) => {
+    const del = filas.filter(r => r.producto === producto);
+    if (!del.length) return "";
+    const kg = del.reduce((s, r) => s + Number(r.peso_neto), 0);
+    const can = del.reduce((s, r) => s + Number(r.canastas), 0);
+    return `<tr class="plat-grupo plat-grupo-${producto.toLowerCase()}"><td colspan="8">${titulo} · ${del.length} salida${del.length > 1 ? "s" : ""} · ${fmtKgPlatano(kg)} · ${fmtCanastasPlatano(can)}</td></tr>`
+      + del.map(filaPlatanoSalidaHist).join("");
+  }).join("");
+  document.getElementById("tablaPlatanoSalidasHist").innerHTML = grupos
+    || `<tr class="empty-row"><td colspan="8">Sin salidas en ese rango.</td></tr>`;
+  wirePlatanoAccionesEnTabla("tablaPlatanoSalidasHist");
+}
+function filaPlatanoSalidaHist(r) {
+  return `
     <tr>
       <td>${r.fecha}</td>
       <td>${r.producto === "MADURO" ? "Maduro" + (r.lote ? ` (lote ${r.lote})` : "") : "Verde"}</td>
@@ -1993,23 +2014,49 @@ function renderPlatanoSalidasHist(enRango, textoFiltro) {
       <td>${r.es_pago_prestamo ? "Sí" : "-"}</td>
       ${filaAccionesPlatano("salida", r.id)}
     </tr>
-  `).join("") || `<tr class="empty-row"><td colspan="8">Sin salidas en ese rango.</td></tr>`;
-  wirePlatanoAccionesEnTabla("tablaPlatanoSalidasHist");
+  `;
 }
 
+// Maduración y ajustes agrupados: primero lo que pasó a maduración, luego los
+// ajustes del maduro y al final los del verde, cada grupo con su total; dentro
+// de cada grupo, por lote y tipo de ajuste, y los más recientes primero.
 function renderPlatanoOtrosHist(enRango) {
   const items = [
     ...platanoMaduraciones.filter(r => enRango(r.fecha)).map(r => ({
+      grupo: "maduracion", lote: Number(r.lote),
       tipo: "A maduración", origen: "maduracion", detalle: `Lote ${r.lote}`,
       bruto: r.peso_bruto, canastas: r.canastas, neto: r.peso_neto, fecha: r.fecha, creado_en: r.creado_en, id: r.id,
     })),
     ...platanoAjustes.filter(r => enRango(r.fecha)).map(r => ({
+      grupo: r.ubicacion === "MADURO" ? "ajusteMaduro" : "ajusteVerde", lote: Number(r.lote) || 0,
       tipo: r.kilos ? `Ajuste (${r.concepto || "kilos"})` : "Ajuste canastas", origen: "ajuste",
       detalle: (r.ubicacion === "MADURO" ? `Lote ${r.lote}` : "Verde") + (r.nota ? ` · ${r.nota}` : ""),
       bruto: null, canastas: r.canastas, neto: r.kilos, fecha: r.fecha, creado_en: r.creado_en, id: r.id,
     })),
-  ].sort(ordenarPlatanoPorFecha).slice(0, 300);
-  document.getElementById("tablaPlatanoOtrosHist").innerHTML = items.map(it => {
+  ].sort(ordenarPlatanoPorFecha).slice(0, 300) // los 300 más recientes; luego se agrupan
+    .sort((a, b) => a.lote - b.lote || a.tipo.localeCompare(b.tipo, "es") || ordenarPlatanoPorFecha(a, b));
+  const GRUPOS = [
+    ["maduracion", "Pasado a maduración", "plat-grupo-maduro"],
+    ["ajusteMaduro", "Ajustes del maduro", "plat-grupo-maduro"],
+    ["ajusteVerde", "Ajustes del verde", "plat-grupo-verde"],
+  ];
+  const conSigno = (fmtFn, valor) => (Number(valor) > 0 ? "+" : "") + fmtFn(valor);
+  const html = GRUPOS.map(([clave, titulo, clase]) => {
+    const del = items.filter(it => it.grupo === clave);
+    if (!del.length) return "";
+    const kg = del.reduce((s, it) => s + (Number(it.neto) || 0), 0);
+    const can = del.reduce((s, it) => s + (Number(it.canastas) || 0), 0);
+    const totales = clave === "maduracion"
+      ? `${fmtKgPlatano(kg)} · ${fmtCanastasPlatano(can)}`
+      : `${conSigno(fmtKgPlatano, kg)} · ${conSigno(fmtCanastasPlatano, can)}`;
+    return `<tr class="plat-grupo ${clase}"><td colspan="7">${titulo} · ${del.length} registro${del.length > 1 ? "s" : ""} · ${totales}</td></tr>`
+      + del.map(filaPlatanoOtroHist).join("");
+  }).join("");
+  document.getElementById("tablaPlatanoOtrosHist").innerHTML = html
+    || `<tr class="empty-row"><td colspan="7">Sin maduración ni ajustes en ese rango.</td></tr>`;
+  wirePlatanoAccionesEnTabla("tablaPlatanoOtrosHist");
+}
+function filaPlatanoOtroHist(it) {
     const conSigno = (fmtFn, valor) => (Number(valor) > 0 ? "+" : "") + fmtFn(valor);
     const canastasTexto = it.origen === "ajuste"
       ? (Number(it.canastas) ? conSigno(fmtCanastasPlatano, it.canastas) : "-")
@@ -2028,8 +2075,6 @@ function renderPlatanoOtrosHist(enRango) {
         ${filaAccionesPlatano(it.origen, it.id)}
       </tr>
     `;
-  }).join("") || `<tr class="empty-row"><td colspan="7">Sin maduración ni ajustes en ese rango.</td></tr>`;
-  wirePlatanoAccionesEnTabla("tablaPlatanoOtrosHist");
 }
 
 function renderPlatanoHistorial() {
